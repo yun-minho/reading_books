@@ -372,5 +372,305 @@
   - 処理の分離によって、データの受け渡しや変換が増え、パフォーマンスに影響する可能性がある
   - 関数型コアと可変シェルを分離するため、クラスやコードの量が増加する可能性がある
 
+### 第7章　単体テストの価値を高めるリファクタリング
+- コードベースに手を入れずに価値のあるテストを作ることはできない
+  - 基盤となるコードをリファクタリングしなければ、テストスイートを大きく改善することはできない
+  - 基盤コードのリファクタリングの基本方針は、ビジネスロジックと外部との連携の指揮(オーケストレーション)を分離すること
+    - 第6章の関数型アーキテクチャと同じ発想
+- すべてのプロダクトコードは2つの軸で分類できる
+  - 複雑さ(またはドメイン上の重要性)
+    - 複雑さは、コード内の意思決定(分岐)ポイントの数で定義される
+    - ドメイン上の重要性は、そのコードがプロジェクトの問題領域(ドメイン)にとってどれだけ意味を持つかを表す
+  - 協力者の数
+    - クラスまたはメソッドが持つ協力者の数
+- この2つの要素の組み合わせにより、コードには4つのタイプが存在することが分かる
+  - ドメインモデルとアルゴリズム
+    - 複雑さおよびドメイン上の重要性が高く、協力者の数が少ないコード
+    - 単体テストを行う際に、労力に対して最も得られるものが大きい部分
+      - 複雑なロジックを検証するため回帰防止の効果が大きく、協力者が少なくテストが単純になるため保守コストが低い
+  - 取るに足らないコード
+    - 複雑さおよびドメイン上の重要性が低く、協力者の数も少ないコード
+    - 単体テストを行う必要がまったくない部分
+      - 壊れるようなロジックがなく回帰防止の効果がほとんどないため(形だけのテストになってしまう)
+  - コントローラ
+    - 複雑さおよびドメイン上の重要性が低く、協力者の数が多いコード
+    - 統合テストの一部として簡単にテストすべき部分
+      - 協力者が多く、単体テストで書くと保守コストが大きくなるため
+  - 過度に複雑なコード
+    - 複雑さおよびドメイン上の重要性が高く、協力者の数も多いコード
+    - 単体テストが難しいが、必ずテストする必要がある部分
+    - この部分はリファクタリングによって、ドメインモデルとアルゴリズム、コントローラへ振り分け、象限上に存在しないようにする必要がある
+- したがって、過度に複雑なコードを取り除いていくことが、システム設計としても単体テストとしても望ましい
+
+- 過度に複雑なコードを分割するために、ヒューマブルオブジェクト(Humble Object)パターンを使用する
+  - ヒューマブルオブジェクトパターンとは?
+    - テストしにくい依存(DB、UI、外部APIなど)と接するコードを可能な限り薄く(humble)し、判断ロジックはテストしやすい側に分離するパターン
+    - 薄くなったオブジェクトには検証すべきロジックがほとんど残らないため、単体テストは不要
+    - 分離された判断ロジック(ドメインモデルとアルゴリズムの象限に該当)は外部依存を持たないため、単体テストで容易に検証できるようになる
+    - ヘキサゴナルアーキテクチャと関数型アーキテクチャも、このパターンの適用例と見なせる
+      - ドメイン層とアプリケーションサービス層の分離 == 関数型コアと可変シェルの分離
+    - 例)
+      ```kotlin
+      // before(判定ロジックが他の協力者と混在している)
+      class UserMailer(
+        private val repository: UserRepository,
+        private val mailer: Mailer,
+      ) {
+        fun run(now: Instant) {
+          repository.findAll()
+            .filter { it.lastLoginAt.isBefore(now.minus(30, ChronoUnit.DAYS)) }
+            .forEach { mailer.send(it.email, "Long time no see!") }
+        }
+      }
+      ```
+      ```kotlin
+      // after(判定ロジックを別に切り出し、協力者を使う部分は薄い殻として残す)
+      fun selectUsers(users: List<User>, now: Instant): List<User> {
+        return users.filter { it.lastLoginAt.isBefore(now.minus(30, ChronoUnit.DAYS)) }
+      }
+
+      class UserMailer(
+        private val repository: UserRepository,
+        private val mailer: Mailer,
+      ) {
+        fun run(now: Instant) {
+          selectUsers(repository.findAll(), now)
+            .forEach { mailer.send(it.email, "Long time no see!") }
+        }
+      }
+      ```
+
+- 過度に複雑なコードをアルゴリズムとコントローラに振り分ける総合的な例
+  - 例の状況
+    - 新しいメールアドレスのドメインが会社のドメインと同じなら従業員、異なれば顧客として分類する
+    - 分類が変わった場合、会社の従業員数を増減させる
+    - 変更後にDBへ保存し、メッセージバスで変更を通知する
+  - Before: `User`がDBとメッセージバスに直接アクセスする、過度に複雑なコード
+    ```kotlin
+    // ドメインロジック(分類の判断、従業員数の計算)と外部との連携(DB、メッセージバス)が1つのメソッドに混在している
+    class User(
+      var userId: Int = 0,
+      var email: String = "",
+      var type: UserType = UserType.Customer
+    ) {
+      fun changeEmail(userId: Int, newEmail: String) {
+        val data = Database.getUserById(userId)
+        this.userId = userId
+        email = data.email
+        type = data.type
+
+        if (email == newEmail) return
+
+        val company = Database.getCompany()
+        val isEmailCorporate = newEmail.substringAfter("@") == company.domainName
+        val newType = if (isEmailCorporate) UserType.Employee else UserType.Customer
+
+        if (type != newType) {
+          val delta = if (newType == UserType.Employee) 1 else -1
+          Database.saveCompany(company.numberOfEmployees + delta)
+        }
+
+        email = newEmail
+        type = newType
+        Database.saveUser(this)
+        MessageBus.sendEmailChangedMessage(userId, newEmail)
+      }
+    }
+    ```
+  - After1: 暗黙的な依存関係を明示的にする
+    ```kotlin
+    // ドメインロジックと外部との連携(DB、メッセージバス)が1つのメソッドに混在しているが、依存関係が明示化された
+    interface Database {
+      fun getUserById(userId: Int): Array<Any>
+      fun getCompany(): Pair<String, Int>
+      fun saveCompany(numberOfEmployees: Int)
+      fun saveUser(user: User)
+    }
+
+    interface MessageBus {
+      fun sendEmailChangedMessage(userId: Int, newEmail: String)
+    }
+
+    class User(/* ... */) {
+      fun changeEmail(
+        userId: Int,
+        newEmail: String,
+        database: Database,
+        messageBus: MessageBus
+      ) { /* 本文は同じ */ }
+    }
+    ```
+  - After2: アプリケーションサービス層の導入
+    ```kotlin
+    // 外部との連携(DB、メッセージバス)を、新たに導入したアプリケーションサービス層が担当するようにした
+    class User(val userId: Int, var email: String, var type: UserType) {
+      fun changeEmail(newEmail: String, companyDomainName: String, numberOfEmployees: Int): Int {
+        if (email == newEmail) return numberOfEmployees
+
+        val isEmailCorporate = newEmail.substringAfter("@") == companyDomainName
+        val newType = if (isEmailCorporate) UserType.Employee else UserType.Customer
+
+        var newNumberOfEmployees = numberOfEmployees
+        if (type != newType) {
+          newNumberOfEmployees += if (newType == UserType.Employee) 1 else -1
+        }
+
+        email = newEmail
+        type = newType
+        return newNumberOfEmployees
+      }
+    }
+
+    class UserController(
+      private val database: Database,
+      private val messageBus: MessageBus
+    ) {
+      fun changeEmail(userId: Int, newEmail: String) {
+        val data = database.getUserById(userId)
+        val user = User(userId, data[1] as String, data[2] as UserType)
+        val (domainName, numberOfEmployees) = database.getCompany()
+
+        val newNumberOfEmployees = user.changeEmail(newEmail, domainName, numberOfEmployees)
+
+        database.saveCompany(newNumberOfEmployees)
+        database.saveUser(user)
+        messageBus.sendEmailChangedMessage(userId, newEmail)
+      }
+    }
+    ```
+  - After3: アプリケーションサービス層の複雑さを軽減する
+    ```kotlin
+    // コントローラに残っている、取得したDBデータをUserオブジェクトに組み立てるロジックを、別のファクトリに分離
+    object UserFactory {
+      fun create(data: Array<Any>): User {
+        require(data.size >= 3)   // 事前条件
+        return User(data[0] as Int, data[1] as String, data[2] as UserType)
+      }
+    }
+
+    // コントローラ
+    val user = UserFactory.create(database.getUserById(userId))
+    ```
+  - After4: 新しいCompanyクラスの定義
+    ```kotlin
+    // 会社のメールアドレス判定、従業員数の増減など、会社に関する知識をUserからCompanyへ移し、責任を明確化
+    class Company(val domainName: String, var numberOfEmployees: Int) {
+      fun changeNumberOfEmployees(delta: Int) {
+        require(numberOfEmployees + delta >= 0)
+        numberOfEmployees += delta
+      }
+
+      fun isEmailCorporate(email: String): Boolean =
+        email.substringAfter("@") == domainName
+    }
+
+    class User(val userId: Int, var email: String, var type: UserType) {
+      fun changeEmail(newEmail: String, company: Company) {
+        if (email == newEmail) return
+
+        val newType =
+          if (company.isEmailCorporate(newEmail)) UserType.Employee else UserType.Customer
+
+        if (type != newType) {
+          company.changeNumberOfEmployees(if (newType == UserType.Employee) 1 else -1)
+        }
+
+        email = newEmail
+        type = newType
+      }
+    }
+
+    // コントローラ
+    val user = UserFactory.create(database.getUserById(userId))
+    val company = CompanyFactory.create(database.getCompany())
+
+    user.changeEmail(newEmail, company)
+
+    database.saveCompany(company)
+    database.saveUser(user)
+    messageBus.sendEmailChangedMessage(userId, newEmail)
+    ```
+  - 結果
+    - `User`と`Company`は外部の協力者を持たず、複雑なロジックを持つ「ドメインモデルとアルゴリズム」になった → 単体テストの対象
+    - `UserController`は読み取り → 委譲 → 書き込みだけを行う「コントローラ」になった → 統合テストの対象
+    - 「過度に複雑なコード」がなくなった
+
+- 最適な単体テストカバレッジの分析
+  - ドメイン層とユーティリティコードのテストは?
+    - 複雑なロジックが集まっており協力者が少ないため、分岐を漏れなく単体テストする
+    - この部分のテストが、最も少ないコストで最も高い価値をもたらす
+  - 残りの3つの象限のコードのテストは?
+    - コントローラ: 統合テストで代表的なシナリオを確認する
+    - 取るに足らないコード: テストしない
+    - 過度に複雑なコード: リファクタリングでなくす(テストする前に分離する)
+  - 事前条件のテストは?
+    - ドメイン上の重要性がある事前条件だけをテストする
+      - 例: 「従業員数は負の値にならない」
+    - 些細な事前条件(例: nullでない値)はテストしない
+
+- コントローラ内の条件付きロジックの扱い
+  - コントローラには分岐を置かないのが理想だが、外部依存を扱う中で分岐が必要になる場面がある
+    - 例) メールアドレスの変更が不可能な状態であれば、DBの参照自体を行いたくない
+  - 次の3つの特性を同時に満たすことはできず、2つしか取れない
+    - ドメインモデルのテスタビリティ: ドメインが外部依存を知らない
+    - コントローラの簡潔さ: コントローラに分岐がない
+    - パフォーマンス: 不要な外部呼び出しをしない
+  - 上記のうち2つを取ると仮定した場合に選択できる現実的な選択肢
+    - すべての読み取りと書き込みを無条件にコントローラで行う
+      - ドメインモデルのテスタビリティ ↑、コントローラの簡潔さ ↑、パフォーマンス ↓
+    - ドメインに外部依存を注入する
+      - コントローラの簡潔さ ↑、パフォーマンス ↑、ドメインモデルのテスタビリティ ↓
+    - 意思決定をより細かく分割する
+      - ドメインモデルのテスタビリティ ↑、パフォーマンス ↑、コントローラの簡潔さ ↓
+  - この書では「意思決定をより細かく分割する方式」を推奨している
+
+- 意思決定をより細かく分割するために、以下の2つのパターンを利用できる
+  - `CanExecute`/`Execute`(確認後実行)パターン
+    - ドメインモデルが「実行できるか」を先に知らせ(`canXxx`)、コントローラがその結果で流れを制御する
+    - `execute`側では、`canXxx`を通過していることを事前条件として検証する
+      ```kotlin
+      class User(var email: String, val isEmailConfirmed: Boolean) {
+        fun canChangeEmail(): String? =
+          if (isEmailConfirmed) "確定済みのメールアドレスは変更できない" else null
+
+        fun changeEmail(newEmail: String, company: Company) {
+          check(canChangeEmail() == null)   // 事前条件
+          // ...
+        }
+      }
+
+      // コントローラ
+      fun changeEmail(userId: Int, newEmail: String): String {
+        val user = repository.getUser(userId)
+        user.canChangeEmail()?.let { return it }
+
+        val company = repository.getCompany()
+        user.changeEmail(newEmail, company)
+        repository.save(user)
+        return "OK"
+      }
+      ```
+  - ドメインイベントパターン
+    - 例えば、「メールアドレスが変わった場合のみメッセージを送る」という判断をコントローラが直接行うと、コントローラの分岐が増える
+    - そこで、ドメインモデルが起きたことをイベントとして記録しておき、コントローラはそれを取り出して処理するだけにする
+    ```kotlin
+    data class EmailChangedEvent(val userId: Int, val newEmail: String)
+
+    class User(/* ... */) {
+      val domainEvents = mutableListOf<EmailChangedEvent>()
+
+      fun changeEmail(newEmail: String, company: Company) {
+        if (email == newEmail) return   // 変わっていなければイベントも発生しない
+        // ...
+        domainEvents.add(EmailChangedEvent(userId, newEmail))
+      }
+    }
+
+    // コントローラ: 分岐なしにイベントを処理するだけ
+    user.domainEvents.forEach { messageBus.sendEmailChangedMessage(it.userId, it.newEmail) }
+    ```
+- 🤔: ドメインモデルとアルゴリズムの層、取るに足らないコード、そしてコントローラだけを可能な限り維持しながら、過度に複雑なコードを取り除いていくことが、単体テストだけでなくシステム設計の面でも良いと理解した。実際にリファクタリング対象をこのように見つけて少しずつ対応していけば、より堅牢で保守しやすいシステムになるのではないかと思った。
+
+
 ## 全体的な感想
 
